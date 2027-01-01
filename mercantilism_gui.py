@@ -1,4 +1,4 @@
-"""Desktop view for the Lisbon simulation. Run with python mercantilism_gui.py."""
+"""Desktop view for the V3 simulation. Run with python mercantilism_gui.py."""
 
 from collections import deque
 from math import ceil
@@ -7,8 +7,8 @@ try:
     from PyQt6.QtCore import QPointF, Qt
     from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
     from PyQt6.QtWidgets import (
-        QAbstractItemView, QApplication, QCheckBox, QFrame, QHBoxLayout,
-        QHeaderView, QLabel, QPushButton, QTabWidget, QTableWidget,
+        QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout,
+        QHeaderView, QLabel, QPushButton, QSplitter, QTabWidget, QTableWidget,
         QTableWidgetItem, QVBoxLayout, QWidget,
     )
 except ModuleNotFoundError as exc:
@@ -16,9 +16,10 @@ except ModuleNotFoundError as exc:
         raise
     raise SystemExit("This window needs PyQt6. Install it with: python -m pip install PyQt6") from exc
 
-from mercantilism_sim_v2 import (
-    ANNUAL_CONSUMPTION_PER_POP, DEFAULT_LOG_DIR, Good, Simulation, Stratum, create_demo_slice,
+from mercantilism_sim_v3 import (
+    DEFAULT_LOG_DIR, Good, Simulation, Stratum, create_demo_slice,
 )
+from mercantilism_map import HexMap
 
 
 STYLESHEET = """
@@ -32,10 +33,11 @@ QPushButton { background: #2d4247; border: 1px solid #526a6c; border-radius: 5px
 QPushButton#primary { background: #a5d5ad; color: #172b20; font-weight: bold; }
 QPushButton:hover, QPushButton#primary:hover { border-color: #eef0e7; }
 QPushButton:focus, QCheckBox:focus { outline: none; border: 1px solid #a5d5ad; }
-QTabBar::tab { background: #223238; color: #bdccc6; padding: 7px 14px; }
+QTabBar::tab { background: #223238; color: #bdccc6; padding: 7px 7px; }
 QTabBar::tab:selected { background: #30484a; color: #fff; }
 QHeaderView::section { background: #2d4146; color: #e4ece1; padding: 5px; border: 0; }
 QTableWidget { background: #1c2b30; alternate-background-color: #233439; border: 0; }
+QSplitter::handle { background: #263b40; }
 """
 
 
@@ -58,7 +60,7 @@ class GrainChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         left, right, top, bottom = 56, self.width() - 26, 14, self.height() - 26
-        ceiling = max(200, ceil(max(self.history) / 200) * 200)
+        ceiling = max(200, ceil(max(max(stocks) for stocks in self.history) / 200) * 200)
         for fraction in (0, 0.25, 0.5, 0.75, 1):
             y = bottom - fraction * (bottom - top)
             painter.setPen(QColor("#3b5257"))
@@ -68,21 +70,16 @@ class GrainChart(QWidget):
             painter.drawText(QPointF(left - 9 - painter.fontMetrics().horizontalAdvance(label), y + 4), label)
 
         spacing = (right - left) / self.weeks
-        points = [
-            QPointF(left + index * spacing, bottom - stock / ceiling * (bottom - top))
-            for index, stock in enumerate(self.history)
-        ]
-        if len(points) > 1:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#2d514b"))
-            painter.drawPolygon(QPolygonF([QPointF(left, bottom), *points, QPointF(points[-1].x(), bottom)]))
-            painter.setPen(QPen(QColor("#a5d5ad"), 2))
+        for stock_index, color in enumerate(("#a5d5ad", "#edc78d")):
+            points = [QPointF(left + index * spacing, bottom - stocks[stock_index] / ceiling * (bottom - top))
+                      for index, stocks in enumerate(self.history)]
+            painter.setPen(QPen(QColor(color), 2))
             painter.drawPolyline(QPolygonF(points))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#a5d5ad"))
-        painter.drawEllipse(points[-1], 4, 4)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(points[-1], 4, 4)
 
-        start = self.elapsed - len(points) + 1
+        start = self.elapsed - len(self.history) + 1
         painter.setPen(QColor("#bdccc6"))
         for offset in range(0, self.weeks + 1, self.weeks // 4):
             label = str(start + offset)
@@ -93,19 +90,24 @@ class GrainChart(QWidget):
 class SimulationWindow(QWidget):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Mercantilism · Lisbon")
-        self.resize(950, 750)
-        self.setMinimumSize(730, 650)
+        self.setWindowTitle("Mercantilism · V3")
+        self.resize(1280, 790)
+        self.setMinimumSize(930, 620)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 16)
         layout.setSpacing(10)
 
         self.calendar = QLabel(objectName="calendar")
-        layout.addWidget(self.calendar)
+        self.network = QLabel(objectName="muted")
+        header = QHBoxLayout()
+        header.addWidget(self.calendar)
+        header.addStretch()
+        header.addWidget(self.network)
+        layout.addLayout(header)
 
         controls = QHBoxLayout()
-        self.levy = QCheckBox("Raise levy")
-        self.order = QCheckBox("Order 0.5 t of spices")
+        self.levy = QCheckBox("Raise Lisbon levy")
+        self.order = QCheckBox("Order 0.5 t of spices in Lisbon")
         self.step_buttons = []
         for text, weeks in (("Step 1 week", 1), ("Step 13 weeks", 13)):
             button = QPushButton(text)
@@ -122,41 +124,90 @@ class SimulationWindow(QWidget):
         controls.addWidget(reset)
         layout.addLayout(controls)
 
+        content = QSplitter(Qt.Orientation.Horizontal)
+        content.setChildrenCollapsible(False)
+        layout.addWidget(content, 1)
+
+        map_panel = QWidget()
+        map_layout = QVBoxLayout(map_panel)
+        map_layout.setContentsMargins(0, 0, 8, 0)
+        self.map = HexMap()
+        self.map.tile_selected.connect(self.select_tile)
+        map_layout.addWidget(self.map, 1)
+        map_layout.addWidget(QLabel(
+            '<span style="color:#ffe7af">⬡</span> Settlement &nbsp;&nbsp;'
+            '<span style="color:#ceb183">┄</span> Trade road &nbsp;&nbsp;'
+            '<span style="color:#f2bb76">▸</span> Caravan', objectName="muted"))
+        content.addWidget(map_panel)
+
+        inspector = QWidget()
+        inspector.setMinimumWidth(415)
+        details = QVBoxLayout(inspector)
+        details.setContentsMargins(8, 0, 0, 0)
+        details.setSpacing(10)
+        content.addWidget(inspector)
+        content.setStretchFactor(0, 3)
+        content.setStretchFactor(1, 2)
+        content.setSizes([720, 485])
+
+        location = QHBoxLayout()
+        location_label = QLabel("Town")
+        self.town = QComboBox()
+        location_label.setBuddy(self.town)
+        location.addWidget(location_label)
+        location.addWidget(self.town, 1)
+        details.addLayout(location)
+
         metrics = QFrame(objectName="metrics")
-        metric_layout = QHBoxLayout(metrics)
+        metric_layout = QGridLayout(metrics)
         metric_layout.setContentsMargins(16, 8, 16, 8)
         self.metrics = []
-        for heading in ("Grain", "Silver", "Spices", "Silver sent east"):
+        for index, heading in enumerate(("Private grain", "Crown grain", "Crown silver", "Production tax")):
             column = QVBoxLayout()
             column.setSpacing(1)
             column.addWidget(QLabel(heading, objectName="muted"))
             value = QLabel(objectName="metricValue")
             column.addWidget(value)
             self.metrics.append(value)
-            metric_layout.addLayout(column, 1)
-        layout.addWidget(metrics)
+            metric_layout.addLayout(column, index // 2, index % 2)
+        metric_layout.setColumnStretch(0, 1)
+        metric_layout.setColumnStretch(1, 1)
+        details.addWidget(metrics)
 
         chart_panel = QFrame(objectName="chartPanel")
         chart_layout = QVBoxLayout(chart_panel)
-        chart_layout.addWidget(QLabel("Grain stockpile (t) by elapsed week", objectName="muted"))
+        chart_layout.addWidget(QLabel(
+            'Grain stockpile (t) by elapsed week &nbsp;·&nbsp; '
+            '<span style="color:#a5d5ad">Private</span> &nbsp; '
+            '<span style="color:#edc78d">Crown</span>', objectName="muted"))
         self.chart = GrainChart(Simulation.WEEKS_PER_YEAR)
         chart_layout.addWidget(self.chart)
-        layout.addWidget(chart_panel, 1)
 
         tabs = QTabWidget()
+        self.warehouse = self.make_table(tabs, "Stocks", ("Good", "Private", "Crown", "Price"))
+        self.warehouse.horizontalHeaderItem(3).setToolTip("Private price in kg of silver per unit")
+        self.warehouse.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.population = self.make_table(tabs, "Population", ("Class", "People", "Assigned", "Satisfaction", "Unrest"))
-        self.workplaces = self.make_table(tabs, "Workplaces", ("Workplace", "Status", "Workers assigned by class"))
-        self.warehouse = self.make_table(tabs, "Stockpile", ("Good", "Quantity", "Local price (kg silver per t)"))
-        layout.addWidget(tabs, 1)
+        self.population.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.workplaces = self.make_table(tabs, "Workplaces", ("Workplace", "Status", "Assigned workers"))
+        self.workplaces.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.workplaces.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        tabs.addTab(chart_panel, "Grain")
+        self.merchants = self.make_table(tabs, "Merchants", ("Merchant house", "Town", "Silver (kg)", "Profit (kg)"))
+        self.caravans = self.make_table(tabs, "Caravans", ("ID", "Route", "Cargo", "Animals", "Sale (kg)", "Status"))
+        self.caravans.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        details.addWidget(tabs, 1)
 
         self.harvest = QLabel(objectName="muted")
+        self.harvest.setWordWrap(True)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.log_location = QLabel(objectName="muted")
         self.log_location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.harvest)
+        details.addWidget(self.harvest)
         layout.addWidget(self.status)
         layout.addWidget(self.log_location)
+        self.town.currentIndexChanged.connect(self.refresh)
         self.reset()
 
     @staticmethod
@@ -178,8 +229,15 @@ class SimulationWindow(QWidget):
             self.show_log_error(exc)
             return
 
-        self.tile = self.sim.tiles[0]
-        self.history = deque([self.tile.get_stock(Good.GRAIN)], maxlen=self.sim.WEEKS_PER_YEAR + 1)
+        self.port = self.sim.tile_list[0]
+        self.history = {
+            tile.name: deque([self.grain_stocks(tile)], maxlen=self.sim.WEEKS_PER_YEAR + 1)
+            for tile in self.sim.tile_list
+        }
+        self.town.blockSignals(True)
+        self.town.clear()
+        self.town.addItems(self.sim.tiles)
+        self.town.blockSignals(False)
         self.levy.setChecked(False)
         self.order.setChecked(False)
         for button in self.step_buttons:
@@ -195,14 +253,15 @@ class SimulationWindow(QWidget):
         self.status.setText(f"Could not write the run log. {error}. Reset to start a new run.")
 
     def advance(self, weeks: int) -> None:
-        levy = next(wp for wp in self.tile.workplaces if wp.kind == "levy")
+        levy = next(wp for wp in self.port.workplaces if wp.kind == "levy")
         levy.active = self.levy.isChecked()
         ordered = self.order.isChecked()
         silver_before = self.sim.silver_drained_to_east
         try:
             for week in range(weeks):
                 self.sim.step_week(buy_spices_tons=0.5 if ordered and week == 0 else 0.0)
-                self.history.append(self.tile.get_stock(Good.GRAIN))
+                for tile in self.sim.tile_list:
+                    self.history[tile.name].append(self.grain_stocks(tile))
         except OSError as exc:
             self.show_log_error(exc)
             return
@@ -223,20 +282,33 @@ class SimulationWindow(QWidget):
         table.setRowCount(len(rows))
         for i, row in enumerate(rows):
             for j, value in enumerate(row):
-                table.setItem(i, j, QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                table.setItem(i, j, item)
+
+    @staticmethod
+    def grain_stocks(tile) -> tuple[float, float]:
+        return tile.get_private(Good.GRAIN), tile.get_crown(Good.GRAIN)
+
+    def select_tile(self, name: str) -> None:
+        self.town.setCurrentText(name)
 
     def refresh(self) -> None:
-        sim, tile = self.sim, self.tile
-        self.calendar.setText(f"Lisbon  ·  {sim.year}, week {sim.week}  ·  {sim.season.value}")
+        sim = self.sim
+        tile = sim.tiles[self.town.currentText()]
+        self.map.show_simulation(sim, tile.name)
+        self.calendar.setText(f"Iberia  ·  {sim.year}, week {sim.week}  ·  {sim.season.value}")
+        self.network.setText(f"Caravans  {len(sim.caravans)} traveling / {sim.caravans_completed} delivered"
+                             f"   ·   Silver sent east  {sim.silver_drained_to_east:,.1f} kg")
         values = (
-            f"{tile.get_stock(Good.GRAIN):,.1f} t",
-            f"{tile.get_stock(Good.SILVER):,.1f} kg",
-            f"{tile.get_stock(Good.SPICES):,.2f} t",
-            f"{sim.silver_drained_to_east:,.1f} kg",
+            f"{tile.get_private(Good.GRAIN):,.1f} t",
+            f"{tile.get_crown(Good.GRAIN):,.1f} t",
+            f"{tile.get_crown(Good.SILVER):,.1f} kg",
+            f"{tile.tax_rate * tile.tax_efficiency:.1%} collected",
         )
         for label, value in zip(self.metrics, values):
             label.setText(value)
-        self.chart.set_history(self.history, sim.tick_count // sim.TICKS_PER_WEEK)
+        self.chart.set_history(self.history[tile.name], sim.tick_count // sim.TICKS_PER_WEEK)
 
         self.fill_table(self.population, [
             (stratum.value, f"{pop.count:,}",
@@ -250,13 +322,22 @@ class SimulationWindow(QWidget):
                        for stratum in Stratum if wp.assigned_workers.get(stratum)) or "—")
             for wp in tile.workplaces
         ])
-        stock_rows = []
-        for good in Good:
-            demand = sum(pop.count * ANNUAL_CONSUMPTION_PER_POP[stratum].get(good, 0.0)
-                         for stratum, pop in tile.pops.items()) / sim.WEEKS_PER_YEAR
-            price = "—" if good == Good.SILVER else f"{tile.local_price(good, demand):.2f}"
-            stock_rows.append((good.value, f"{tile.get_stock(good):,.2f}", price))
-        self.fill_table(self.warehouse, stock_rows)
+        self.fill_table(self.warehouse, [
+            (good.value, f"{tile.get_private(good):,.2f}", f"{tile.get_crown(good):,.2f}",
+             "—" if good == Good.SILVER else f"{tile.local_price(good):.2f}")
+            for good in Good
+        ])
+        self.fill_table(self.merchants, [
+            (wp.name, town.name, f"{wp.silver_treasury:,.2f}", f"{wp.total_profit:,.2f}")
+            for town in sim.tile_list for wp in town.workplaces if wp.kind == "merchant"
+        ])
+        self.fill_table(self.caravans, [
+            (str(caravan.id), f"{caravan.source.name.split(' (')[0]} → {caravan.dest.name.split(' (')[0]}",
+             f"{caravan.quantity:.1f} {caravan.good.unit} {caravan.good.name.lower()}",
+             str(caravan.draft_animals_used), f"{caravan.buyer_silver:,.2f}",
+             f"{caravan.ticks_remaining / sim.TICKS_PER_WEEK:g} wk to arrival" if caravan.ticks_remaining else "Delivered")
+            for caravan in (*sim.caravans, *reversed(sim.recent_deliveries))
+        ])
 
         self.harvest.setText(
             f"Crop in fields  {tile.pending_harvest_grain:,.1f} t    ·    "
