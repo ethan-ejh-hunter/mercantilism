@@ -9,12 +9,26 @@ Updates in v0.2:
 - Household Subsistence & Cottage Industry drip on farms: steady year-round
   output of minor food (garden crops/hunting/fishing), homespun cloth, and
   basic timber/furniture equivalent alongside the major seasonal harvest spike.
+
+Run this file for the terminal demo or run mercantilism_gui.py for the desktop view.
+Both write a JSON Lines file to simulation_logs/ in the working directory. Each
+run starts with units and opening balances, followed by one record per half week.
+Signed stockpile deltas sum to the change in inventory. Planting and field losses
+track potential grain in the fields and have zero stockpile delta.
 """
 
 from __future__ import annotations
+
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Dict, List
+
+
+DEFAULT_LOG_DIR = Path("simulation_logs")
 
 
 # ---------------------------------------------------------------------------
@@ -49,10 +63,10 @@ class Stratum(Enum):
 
 
 class Season(Enum):
-    WINTER = "Winter"   # Ticks 0..25   (low farm demand ~15%)
-    SPRING = "Spring"   # Ticks 26..51  (planting demand ~80%)
-    SUMMER = "Summer"   # Ticks 52..77  (tending demand ~45%, ideal campaign season)
-    AUTUMN = "Autumn"   # Ticks 78..103 (harvest peak ~100%)
+    WINTER = "Winter"   # Low farm demand
+    SPRING = "Spring"   # Planting
+    SUMMER = "Summer"   # Tending
+    AUTUMN = "Autumn"   # Harvest
 
 
 SEASON_FARM_LABOR_WEIGHT = {
@@ -152,6 +166,7 @@ class Workplace:
     efficiency: float = 1.0                      # Modified by tools, tech, etc.
     active: bool = True
     assigned_workers: Dict[Stratum, int] = field(default_factory=dict)
+    planted_grain: float = 0.0                   # Tonnes set by spring planting
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +186,9 @@ class Tile:
     # Tracking for harvest & diagnostics
     pending_harvest_grain: float = 0.0
     last_harvest_grain: float = 0.0
+    harvested_this_year: float = 0.0
+    harvest_lost_this_year: float = 0.0
+    last_harvest_lost_grain: float = 0.0
     effective_soil_yield: float = 1.0  # Weighted avg yield of currently farmed land
 
     def get_stock(self, good: Good) -> float:
@@ -221,33 +239,95 @@ class Tile:
 # ---------------------------------------------------------------------------
 
 class Simulation:
-    TICKS_PER_YEAR = 104  # 2 ticks per week
+    TICKS_PER_WEEK = 2
+    WEEKS_PER_YEAR = 52
+    TICKS_PER_YEAR = TICKS_PER_WEEK * WEEKS_PER_YEAR
+    TICKS_PER_SEASON = TICKS_PER_YEAR // len(Season)
+    SPICE_IMPORT_PRICE = BASE_PRICES[Good.SPICES] * 1.5
 
-    def __init__(self, tiles: List[Tile]):
+    def __init__(self, tiles: List[Tile], *, log_dir: Path | None = None):
         self.tiles = tiles
         self.tick_count = 0
         self.year = 1492
         self.silver_drained_to_east = 0.0
+        self.log_path: Path | None = None
+        self._flows: list[dict] = []
+
+        if log_dir is not None:
+            log_dir = log_dir.resolve()
+            log_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=log_dir,
+                                    prefix=f"run-{timestamp}-", suffix=".jsonl", delete=False) as log:
+                self.log_path = Path(log.name)
+                start = {"record": "start", "schema_version": 1, "tick": 0, "year": self.year,
+                         "units": {good.name.lower(): "kg" if good == Good.SILVER else "t" for good in Good},
+                         "tiles": self._tile_snapshots()}
+                log.write(json.dumps(start) + "\n")
+
+    def _tile_snapshots(self) -> list[dict]:
+        return [
+            {
+                "tile": tile.name,
+                "stockpile": {good.name.lower(): tile.get_stock(good) for good in Good},
+                "crop_in_fields_t": tile.pending_harvest_grain,
+                "gathered_this_year_t": tile.harvested_this_year,
+                "lost_this_year_t": tile.harvest_lost_this_year,
+                "population": {s.name.lower(): {"people": pop.count, "satisfaction": pop.satisfaction,
+                                                 "unrest": pop.unrest} for s, pop in tile.pops.items()},
+                "workplaces": [
+                    {"name": wp.name, "kind": wp.kind, "active": wp.active,
+                     "workers": {s.name.lower(): wp.assigned_workers.get(s, 0) for s in Stratum}}
+                    for wp in tile.workplaces
+                ],
+            }
+            for tile in self.tiles
+        ]
+
+    def _record_flow(self, tile: Tile, good: Good, quantity: float, *, kind: str,
+                     source: str | None, destination: str | None, stockpile_delta: float = 0.0) -> None:
+        if self.log_path is not None and quantity > 0:
+            self._flows.append({
+                "kind": kind, "tile": tile.name, "good": good.name.lower(), "quantity": quantity,
+                "source": source, "destination": destination, "stockpile_delta": stockpile_delta,
+            })
+
+    def _move_stock(self, tile: Tile, good: Good, amount: float, *, kind: str, counterparty: str) -> None:
+        if self.log_path is None:
+            tile.add_stock(good, amount)
+            return
+
+        before = tile.get_stock(good)
+        tile.add_stock(good, amount)
+        delta = tile.get_stock(good) - before
+        stockpile = f"{tile.name} stockpile"
+        source, destination = (counterparty, stockpile) if delta > 0 else (stockpile, counterparty)
+        self._record_flow(tile, good, abs(delta), kind=kind, source=source,
+                          destination=destination, stockpile_delta=delta)
 
     @property
     def tick_in_year(self) -> int:
         return self.tick_count % self.TICKS_PER_YEAR
 
     @property
+    def week(self) -> int:
+        """One-based week containing the next tick."""
+        return self.tick_in_year // self.TICKS_PER_WEEK + 1
+
+    @property
     def season(self) -> Season:
-        t = self.tick_in_year
-        if t < 26:
-            return Season.WINTER
-        elif t < 52:
-            return Season.SPRING
-        elif t < 78:
-            return Season.SUMMER
-        else:
-            return Season.AUTUMN
+        return tuple(Season)[self.tick_in_year // self.TICKS_PER_SEASON]
+
+    def step_week(self, buy_spices_tons: float = 0.0) -> None:
+        """Advance both ticks and place the optional spice order once."""
+        self.step(buy_spices_tons=buy_spices_tons)
+        for _ in range(self.TICKS_PER_WEEK - 1):
+            self.step()
 
     def step(self, buy_spices_tons: float = 0.0) -> None:
         season = self.season
         farm_weight = SEASON_FARM_LABOR_WEIGHT[season]
+        self._flows.clear()
 
         for tile in self.tiles:
             self._allocate_labor(tile, season, farm_weight)
@@ -255,23 +335,43 @@ class Simulation:
             self._consume_and_update_pops(tile)
             self._apply_spoilage(tile)
 
+        spice_order = None
         if buy_spices_tons > 0:
-            self._import_spices_from_middleman(self.tiles[0], buy_spices_tons)
+            port = self.tiles[0]
+            filled = self._import_spices_from_middleman(port, buy_spices_tons)
+            spice_order = {"tile": port.name, "requested_t": buy_spices_tons,
+                           "price_kg": buy_spices_tons * self.SPICE_IMPORT_PRICE, "filled": filled}
 
-        # Trigger Autumn Harvest at end of Autumn (tick 103)
-        if self.tick_in_year == 103:
+        if self.log_path is not None:
+            tick_record = {
+                "record": "tick", "tick": self.tick_count + 1, "year": self.year, "week": self.week,
+                "tick_in_week": self.tick_count % self.TICKS_PER_WEEK + 1, "season": season.value,
+                "flows": self._flows, "tiles": self._tile_snapshots(), "spice_order": spice_order,
+                "silver_sent_east_kg": self.silver_drained_to_east,
+            }
+
+        if self.tick_in_year == self.TICKS_PER_YEAR - 1:
             for tile in self.tiles:
-                tile.last_harvest_grain = tile.pending_harvest_grain
-                tile.add_stock(Good.GRAIN, tile.pending_harvest_grain)
+                tile.last_harvest_grain = tile.harvested_this_year
+                tile.last_harvest_lost_grain = tile.harvest_lost_this_year
+                tile.harvested_this_year = 0.0
+                tile.harvest_lost_this_year = 0.0
                 tile.pending_harvest_grain = 0.0
+                for wp in tile.workplaces:
+                    wp.planted_grain = 0.0
 
         self.tick_count += 1
         if self.tick_in_year == 0:
             self.year += 1
 
+        if self.log_path is not None:
+            with self.log_path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(tick_record) + "\n")
+
     def _allocate_labor(self, tile: Tile, season: Season, farm_weight: float) -> None:
         available = {s: pop.count for s, pop in tile.pops.items()}
-        for wp in tile.workplaces:
+        # Levies draw from the same local labor pool before civilian workplaces.
+        for wp in sorted(tile.workplaces, key=lambda wp: wp.kind != "levy"):
             wp.assigned_workers = {s: 0 for s in Stratum}
             if not wp.active:
                 continue
@@ -295,49 +395,15 @@ class Simulation:
         tile.tax_efficiency = min(0.95, 0.50 + 0.40 * admin_coverage)
 
         for wp in tile.workplaces:
+            total_req = sum(wp.labor_requirements.values()) or 1
+            if wp.kind == "farm":
+                self._run_farm(tile, wp, season, farm_weight)
+                continue
             if not wp.active or wp.kind == "admin":
                 continue
 
-            total_req = sum(wp.labor_requirements.values()) or 1
-            if wp.kind == "farm":
-                eff_req = max(1, int(total_req * farm_weight))
-            else:
-                eff_req = total_req
             assigned_total = sum(wp.assigned_workers.values())
-            staff_ratio = min(1.0, assigned_total / eff_req)
-
-            if wp.kind == "farm":
-                # 1. Best-first land tier yield (Prime -> Standard -> Marginal)
-                tile.effective_soil_yield = tile.calculate_land_yield(assigned_total)
-
-                # 2. Steady year-round household subsistence drip
-                #    (kitchen gardens, hunting/fishing, basic timber/furniture, etc.)
-                labor_scale = assigned_total / 1000.0
-                for good, per_1k in wp.subsistence_outputs_per_1000_workers.items():
-                    tile.add_stock(good, per_1k * labor_scale)
-
-                # 3. Major seasonal harvest accumulator
-                base_grain_yield = (
-                    wp.outputs_per_tick.get(Good.GRAIN, 0.0)
-                    * tile.effective_soil_yield
-                    * wp.efficiency
-                )
-                if season == Season.SPRING:
-                    tile.pending_harvest_grain += base_grain_yield * staff_ratio * 1.4
-                elif season == Season.SUMMER:
-                    tile.pending_harvest_grain += base_grain_yield * staff_ratio * 0.6
-                elif season == Season.AUTUMN:
-                    harvest_penalty = 0.4 + 0.6 * staff_ratio
-                    tile.pending_harvest_grain *= harvest_penalty
-                    tile.pending_harvest_grain += base_grain_yield * staff_ratio * 1.0
-                elif season == Season.WINTER:
-                    # Extra cottage spinning when fields are dormant
-                    wool_used = min(tile.get_stock(Good.WOOL), 0.15)
-                    if wool_used > 0:
-                        tile.add_stock(Good.WOOL, -wool_used)
-                        tile.add_stock(Good.HOMESPUN, wool_used * 0.9)
-                continue
-
+            staff_ratio = min(1.0, assigned_total / total_req)
             if staff_ratio <= 0:
                 continue
 
@@ -353,9 +419,42 @@ class Simulation:
                 continue
 
             for good, amt in wp.inputs_per_tick.items():
-                tile.add_stock(good, -amt * run_factor)
+                self._move_stock(tile, good, -amt * run_factor, kind="workplace_input", counterparty=wp.name)
             for good, amt in wp.outputs_per_tick.items():
-                tile.add_stock(good, amt * run_factor * wp.efficiency)
+                self._move_stock(tile, good, amt * run_factor * wp.efficiency,
+                                 kind="workplace_output", counterparty=wp.name)
+
+    def _run_farm(self, tile: Tile, wp: Workplace, season: Season, farm_weight: float) -> None:
+        assigned = sum(wp.assigned_workers.values())
+        needed = sum(int(req * farm_weight) for req in wp.labor_requirements.values())
+        staff_ratio = min(1.0, assigned / max(1, needed))
+        tile.effective_soil_yield = tile.calculate_land_yield(assigned)
+
+        for good, per_1k in wp.subsistence_outputs_per_1000_workers.items():
+            self._move_stock(tile, good, per_1k * assigned / 1000.0,
+                             kind="subsistence_output", counterparty=wp.name)
+
+        fields = f"{wp.name} fields"
+        if season == Season.SPRING:
+            # Carry over the original combined 1.4 + 0.6 + 1.0 crop multiplier.
+            planted = (wp.outputs_per_tick.get(Good.GRAIN, 0.0) * 3.0
+                       * tile.effective_soil_yield * wp.efficiency * staff_ratio)
+            wp.planted_grain += planted
+            tile.pending_harvest_grain += planted
+            self._record_flow(tile, Good.GRAIN, planted, kind="planting", source=None, destination=fields)
+        elif season == Season.AUTUMN:
+            ripe = wp.planted_grain / self.TICKS_PER_SEASON
+            gathered = ripe * staff_ratio
+            lost = ripe - gathered
+            self._move_stock(tile, Good.GRAIN, gathered, kind="harvest", counterparty=fields)
+            tile.pending_harvest_grain = max(0.0, tile.pending_harvest_grain - ripe)
+            tile.harvested_this_year += gathered
+            tile.harvest_lost_this_year += lost
+            self._record_flow(tile, Good.GRAIN, lost, kind="field_loss", source=fields, destination=None)
+        elif season == Season.WINTER:
+            wool_used = min(tile.get_stock(Good.WOOL), 0.15 * staff_ratio)
+            self._move_stock(tile, Good.WOOL, -wool_used, kind="cottage_input", counterparty=wp.name)
+            self._move_stock(tile, Good.HOMESPUN, wool_used * 0.9, kind="cottage_output", counterparty=wp.name)
 
     def _consume_and_update_pops(self, tile: Tile) -> None:
         for stratum, pop in tile.pops.items():
@@ -366,7 +465,8 @@ class Simulation:
                 needed = (annual_per_cap / self.TICKS_PER_YEAR) * pop.count
                 have = tile.get_stock(good)
                 taken = min(needed, have)
-                tile.add_stock(good, -taken)
+                self._move_stock(tile, good, -taken, kind="household_consumption",
+                                 counterparty=f"{stratum.value} households")
                 total_req += needed
                 total_got += taken
 
@@ -380,21 +480,24 @@ class Simulation:
         for good, rate in SPOILAGE_RATE.items():
             curr = tile.get_stock(good)
             if curr > 0:
-                tile.add_stock(good, -curr * rate)
+                self._move_stock(tile, good, -curr * rate, kind="spoilage", counterparty="Storage loss")
 
-    def _import_spices_from_middleman(self, port_tile: Tile, tons: float) -> None:
-        silver_cost = tons * BASE_PRICES[Good.SPICES] * 1.5
-        if port_tile.get_stock(Good.SILVER) >= silver_cost:
-            port_tile.add_stock(Good.SILVER, -silver_cost)
-            port_tile.add_stock(Good.SPICES, tons)
-            self.silver_drained_to_east += silver_cost
+    def _import_spices_from_middleman(self, port_tile: Tile, tons: float) -> bool:
+        silver_cost = tons * self.SPICE_IMPORT_PRICE
+        if port_tile.get_stock(Good.SILVER) < silver_cost:
+            return False
+        middleman = "Middleman port"
+        self._move_stock(port_tile, Good.SILVER, -silver_cost, kind="trade_payment", counterparty=middleman)
+        self._move_stock(port_tile, Good.SPICES, tons, kind="trade_import", counterparty=middleman)
+        self.silver_drained_to_east += silver_cost
+        return True
 
 
 # ---------------------------------------------------------------------------
 # 7. Build the "Lisbon / Iberia Vertical Slice" & Run a 1-Year Demo
 # ---------------------------------------------------------------------------
 
-def create_demo_slice(peasant_count: int = 4000) -> Simulation:
+def create_demo_slice(peasant_count: int = 4000, *, log_dir: Path | None = None) -> Simulation:
     lisbon = Tile(
         name="Lisbon (Port & Capital)",
         land_tiers=[
@@ -468,26 +571,26 @@ def create_demo_slice(peasant_count: int = 4000) -> Simulation:
             ),
         ],
     )
-    return Simulation([lisbon])
+    return Simulation([lisbon], log_dir=log_dir)
 
 
 if __name__ == "__main__":
-    sim = create_demo_slice()
+    sim = create_demo_slice(log_dir=DEFAULT_LOG_DIR)
     lisbon = sim.tiles[0]
 
     print("=== Early Modern Logistics Prototype v0.2: 1-Year Demo (Lisbon) ===")
     print(f"Start: Grain={lisbon.get_stock(Good.GRAIN):.1f}t | Silver={lisbon.get_stock(Good.SILVER):.1f}kg | Spices={lisbon.get_stock(Good.SPICES):.1f}t")
 
-    for t in range(Simulation.TICKS_PER_YEAR):
-        levy_wp = next(wp for wp in lisbon.workplaces if wp.kind == "levy")
-        levy_wp.active = (sim.season == Season.AUTUMN)
+    levy_wp = next(wp for wp in lisbon.workplaces if wp.kind == "levy")
+    for _ in range(Simulation.WEEKS_PER_YEAR):
+        week, season = sim.week, sim.season
+        levy_wp.active = season == Season.AUTUMN
+        buy_spices = 0.5 if week in (7, 20, 33, 46) else 0.0
+        sim.step_week(buy_spices_tons=buy_spices)
 
-        buy_spices = 0.5 if sim.tick_in_year in (12, 38, 64, 90) else 0.0
-        sim.step(buy_spices_tons=buy_spices)
-
-        if sim.tick_in_year in (25, 51, 77, 103):
+        if sim.season != season:
             print(
-                f"End of {sim.season.value:6s} | "
+                f"End of {season.value:6s} | "
                 f"Grain={lisbon.get_stock(Good.GRAIN):7.1f}t | "
                 f"EffSoil={lisbon.effective_soil_yield:.2f}x | "
                 f"Silver={lisbon.get_stock(Good.SILVER):6.1f}kg | "
@@ -496,4 +599,6 @@ if __name__ == "__main__":
             )
 
     print(f"\nLast Harvest Brought In: {lisbon.last_harvest_grain:.1f}t")
+    print(f"Last Harvest Lost in Fields: {lisbon.last_harvest_lost_grain:.1f}t")
     print(f"Total Silver Drained to Middleman: {sim.silver_drained_to_east:.1f}kg")
+    print(f"Simulation log: {sim.log_path}")
